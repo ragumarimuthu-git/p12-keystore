@@ -37,15 +37,41 @@ impl<'a> Pbes1<'a> {
     where
         T: KeyInit + BlockCipherDecrypt + BlockCipherEncrypt,
     {
-        let key = kdf::derive_key_utf8::<Sha1>(
-            password,
-            self.salt,
-            kdf::Pkcs12KeyType::EncryptionKey,
-            self.iterations,
-            size,
-        )?;
+        let result = self.cbc_with::<T>(data, password, size, false);
 
-        let iv = kdf::derive_key_utf8::<Sha1>(password, self.salt, kdf::Pkcs12KeyType::Iv, self.iterations as _, 8)?;
+        // For an empty password RFC 7292 Appendix B.1 is ambiguous: it may be
+        // encoded either as the two-byte BMPString NUL terminator or as a
+        // zero-length byte string. Producers such as Windows/Azure Key Vault use
+        // the zero-length form. When decrypting fails with the standard encoding,
+        // retry with the zero-length encoding before giving up.
+        if self.mode == PbeMode::Decrypt && password.is_empty() && result.is_err() {
+            return self.cbc_with::<T>(data, password, size, true);
+        }
+
+        result
+    }
+
+    fn cbc_with<T>(&self, data: &[u8], password: &str, size: usize, empty_password: bool) -> Result<Vec<u8>>
+    where
+        T: KeyInit + BlockCipherDecrypt + BlockCipherEncrypt,
+    {
+        let (key, iv) = if empty_password {
+            (
+                kdf::derive_key::<Sha1>(&[], self.salt, kdf::Pkcs12KeyType::EncryptionKey, self.iterations, size),
+                kdf::derive_key::<Sha1>(&[], self.salt, kdf::Pkcs12KeyType::Iv, self.iterations, 8),
+            )
+        } else {
+            (
+                kdf::derive_key_utf8::<Sha1>(
+                    password,
+                    self.salt,
+                    kdf::Pkcs12KeyType::EncryptionKey,
+                    self.iterations,
+                    size,
+                )?,
+                kdf::derive_key_utf8::<Sha1>(password, self.salt, kdf::Pkcs12KeyType::Iv, self.iterations as _, 8)?,
+            )
+        };
 
         if self.mode == PbeMode::Encrypt {
             let cipher = cbc::Encryptor::<T>::new_from_slices(&key, &iv).map_err(|_| Error::InvalidLength)?;

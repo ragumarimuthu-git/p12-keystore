@@ -90,34 +90,57 @@ pub fn verify_mac(mac_data: &MacData, password: &str, data: &[u8]) -> Result<()>
     }
 
     match mac_data.mac.algorithm.oid {
-        oid::SHA1_OID => {
-            let key = kdf::derive_key_utf8::<Sha1>(
-                password,
-                mac_data.mac_salt.as_bytes(),
-                kdf::Pkcs12KeyType::Mac,
-                mac_data.iterations,
-                Sha1::output_size(),
-            )?;
-            let mut hmac = hmac::Hmac::<Sha1>::new_from_slice(&key).map_err(|_| Error::InvalidLength)?;
-            hmac.update(data);
-            hmac.verify_slice(mac_data.mac.digest.as_bytes())?;
-            Ok(())
-        }
-        oid::SHA256_OID => {
-            let key = kdf::derive_key_utf8::<Sha256>(
-                password,
-                mac_data.mac_salt.as_bytes(),
-                kdf::Pkcs12KeyType::Mac,
-                mac_data.iterations,
-                Sha256::output_size(),
-            )?;
-            let mut hmac = hmac::Hmac::<Sha256>::new_from_slice(&key).map_err(|_| Error::InvalidLength)?;
-            hmac.update(data);
-            hmac.verify_slice(mac_data.mac.digest.as_bytes())?;
-            Ok(())
-        }
+        oid::SHA1_OID => verify_hmac::<Sha1>(password, mac_data, data),
+        oid::SHA256_OID => verify_hmac::<Sha256>(password, mac_data, data),
         _ => Err(Error::UnsupportedEncryptionScheme),
     }
+}
+
+/// Verify the container MAC using the digest `D`.
+///
+/// For an empty password RFC 7292 Appendix B.1 is ambiguous: the password is a
+/// BMPString terminated by two NUL bytes, so an empty password can be encoded
+/// either as those two terminator bytes (`00 00`) or as a zero-length byte
+/// string. Different producers disagree — OpenSSL and RustCrypto use the
+/// terminator form, while Windows/Azure Key Vault emit a zero-length password.
+/// To interoperate with both, when the password is empty we try the standard
+/// terminator encoding first and fall back to the zero-length encoding.
+fn verify_hmac<D>(password: &str, mac_data: &MacData, data: &[u8]) -> Result<()>
+where
+    D: Digest + hmac::EagerHash + hmac::digest::FixedOutputReset + hmac::digest::block_api::BlockSizeUser,
+    hmac::Hmac<D>: KeyInit + Mac,
+{
+    let salt = mac_data.mac_salt.as_bytes();
+    let output_size = <D as Digest>::output_size();
+    let expected = mac_data.mac.digest.as_bytes();
+
+    // Convention 1: BMPString password with the two-byte NUL terminator.
+    let key = kdf::derive_key_utf8::<D>(
+        password,
+        salt,
+        kdf::Pkcs12KeyType::Mac,
+        mac_data.iterations,
+        output_size,
+    )?;
+    let result = verify_hmac_with_key::<D>(&key, data, expected);
+    if result.is_ok() || !password.is_empty() {
+        return result;
+    }
+
+    // Convention 2: empty password encoded as a zero-length byte string.
+    let key = kdf::derive_key::<D>(&[], salt, kdf::Pkcs12KeyType::Mac, mac_data.iterations, output_size);
+    verify_hmac_with_key::<D>(&key, data, expected)
+}
+
+fn verify_hmac_with_key<D>(key: &[u8], data: &[u8], expected: &[u8]) -> Result<()>
+where
+    D: hmac::EagerHash,
+    hmac::Hmac<D>: KeyInit + Mac,
+{
+    let mut hmac = <hmac::Hmac<D>>::new_from_slice(key).map_err(|_| Error::InvalidLength)?;
+    hmac.update(data);
+    hmac.verify_slice(expected)?;
+    Ok(())
 }
 
 pub fn parse_auth_safe(safe: &ContentInfo, password: &str) -> Result<ParsedAuthSafe> {
